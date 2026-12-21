@@ -11,13 +11,16 @@ import net.minecraft.world.entity.ai.attributes.AttributeModifier;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.ai.goal.FleeSunGoal;
 import net.minecraft.world.entity.ai.goal.RestrictSunGoal;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.monster.Zombie;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.BowItem;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
 import net.minecraftforge.event.entity.EntityJoinLevelEvent;
+import net.minecraftforge.event.entity.living.LivingDropsEvent;
 import net.minecraftforge.event.entity.living.LivingEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 
@@ -32,7 +35,7 @@ public class ZombieEvents {
         return type == EntityType.ZOMBIE || type == EntityType.HUSK;
     }
 
-    private static boolean isNight(Level l) {
+    static boolean isNight(Level l) {
         if (l.dimension() != Level.OVERWORLD) return false;
         long t = l.getDayTime() % 24000L;
         return t >= 13000L && t < 23000L;
@@ -47,25 +50,34 @@ public class ZombieEvents {
 
         boolean already = z.goalSelector.getAvailableGoals().stream().anyMatch(w ->
                 w.getGoal() instanceof ShieldGoal || w.getGoal() instanceof BowAttackGoal
-                        || w.getGoal() instanceof WeaponSwitchGoal || w.getGoal() instanceof RestrictSunGoal);
+                        || w.getGoal() instanceof WeaponSwitchGoal || w.getGoal() instanceof RestrictSunGoal
+                        || w.getGoal() instanceof SeekLootGoal || w.getGoal() instanceof BuildToTargetGoal
+                        || w.getGoal() instanceof GrindGoal);
         if (!already) {
             if (SZConfig.SHIELDS.get()) z.goalSelector.addGoal(1, new ShieldGoal(z));
             if (SZConfig.BOWS.get()) z.goalSelector.addGoal(1, new BowAttackGoal(z));
             if (SZConfig.WEAPON_SWITCH.get()) z.goalSelector.addGoal(1, new WeaponSwitchGoal(z));
+            if (SZConfig.BUILD.get()) z.goalSelector.addGoal(2, new BuildToTargetGoal(z));
             if (SZConfig.SEEK_SHADE.get() && z.getType() == EntityType.ZOMBIE) {
                 z.goalSelector.addGoal(3, new RestrictSunGoal(z));
                 z.goalSelector.addGoal(3, new FleeSunGoal(z, 1.1D));
             }
+            if (SZConfig.PICKUP_LOOT.get()) z.goalSelector.addGoal(4, new SeekLootGoal(z));
+            if (SZConfig.GRIND.get()) z.goalSelector.addGoal(5, new GrindGoal(z));
         }
+        if (SZConfig.PICKUP_LOOT.get()) z.setCanPickUpLoot(false); // we handle pickup ourselves
         if (SZConfig.BREAK_DOORS.get()) z.setCanBreakDoors(true);
 
         if (!e.loadedFromDisk() && !z.getPersistentData().getBoolean(INIT_TAG)) {
             giveGear(z);
             z.getPersistentData().putBoolean(INIT_TAG, true);
         }
+        SmartZombies.LOGGER.info("SmartZombies handled {} main={} off={} blocks={}",
+                z.getType(), z.getMainHandItem(), z.getOffhandItem(), ZombieGear.getBlocks(z));
     }
 
     private void giveGear(Zombie z) {
+        if (!SZConfig.START_GEAR.get()) return; // zombies start empty-handed and earn their gear
         RandomSource r = z.getRandom();
         if (z.getMainHandItem().isEmpty()) {
             if (SZConfig.BOWS.get() && r.nextDouble() < SZConfig.BOW_CHANCE.get()) {
@@ -84,13 +96,43 @@ public class ZombieEvents {
                 && r.nextDouble() < SZConfig.SHIELD_CHANCE.get()) {
             z.setItemSlot(EquipmentSlot.OFFHAND, new ItemStack(Items.SHIELD));
         }
+        if (SZConfig.BUILD.get() && r.nextDouble() < SZConfig.BUILDER_CHANCE.get()) {
+            Item block = r.nextBoolean() ? Items.COBBLESTONE : Items.DIRT;
+            ZombieGear.setBlocks(z, new ItemStack(block, 16 + r.nextInt(17)));
+        }
+    }
+
+    @SubscribeEvent
+    public void onDrops(LivingDropsEvent e) {
+        if (!(e.getEntity() instanceof Zombie)) return;
+        Zombie z = (Zombie) e.getEntity();
+        if (z.level().isClientSide || !supported(z)) return;
+
+        ItemStack alt = ZombieGear.getAlt(z);
+        if (!alt.isEmpty() && (z.getPersistentData().getBoolean(ZombieGear.ALT_KEEP)
+                || z.getRandom().nextFloat() < 0.085F)) {
+            addDrop(e, z, alt);
+        }
+        ItemStack blocks = ZombieGear.getBlocks(z);
+        if (!blocks.isEmpty()) addDrop(e, z, blocks);
+    }
+
+    private static void addDrop(LivingDropsEvent e, Zombie z, ItemStack s) {
+        ItemEntity ie = new ItemEntity(z.level(), z.getX(), z.getY(), z.getZ(), s.copy());
+        ie.setDefaultPickUpDelay();
+        e.getDrops().add(ie);
     }
 
     @SubscribeEvent
     public void onTick(LivingEvent.LivingTickEvent e) {
         if (!(e.getEntity() instanceof Zombie)) return;
         Zombie z = (Zombie) e.getEntity();
-        if (z.level().isClientSide || z.tickCount % 20 != 0 || !supported(z)) return;
+        if (z.level().isClientSide || !supported(z)) return;
+        if (SZConfig.SUN_IMMUNITY.get() && z.getRemainingFireTicks() > 0 && z.level().isDay()
+                && !z.isInLava() && ZombieKit.hasProgress(z)) {
+            z.clearFire(); // grinders survive the sunrise so their progress isn't lost
+        }
+        if (z.tickCount % 20 != 0) return;
 
         boolean night = SZConfig.NIGHT_BUFF.get() && isNight(z.level());
         setMod(z.getAttribute(Attributes.MOVEMENT_SPEED), SPEED_ID, "smartzombies.speed",
